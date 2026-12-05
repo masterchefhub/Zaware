@@ -1,0 +1,2016 @@
+-- Cabin Crew OS — macOS Liquid Glass UI for Cabin Crew Simulator
+-- Built with custom frosted glass layers, traffic-light controls, live telemetry, and macOS notifications
+
+local Players = game:GetService("Players")
+local Lighting = game:GetService("Lighting")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- Tear down any previous instance cleanly
+local genv = (getgenv and getgenv()) or _G
+if type(genv._CCS_MacOS_Cleanup) == "function" then
+	pcall(genv._CCS_MacOS_Cleanup)
+end
+
+local function safeRequire(instance: Instance?): any
+	if not instance or not instance:IsA("ModuleScript") then
+		return nil
+	end
+	local ok, mod = pcall(require, instance)
+	return if ok then mod else nil
+end
+
+local function findChildPath(root: Instance?, ...: string): Instance?
+	local cur: Instance? = root
+	for _, name in ipairs({ ... }) do
+		if not cur then
+			return nil
+		end
+		cur = cur:FindFirstChild(name)
+	end
+	return cur
+end
+
+-- Game Modules (all safely guarded)
+local sharedModules = ReplicatedStorage:FindFirstChild("shared_modules")
+local clientFolder = ReplicatedStorage:FindFirstChild("Client")
+local Bridge = safeRequire(findChildPath(sharedModules, "Bridge"))
+local Network = safeRequire(findChildPath(sharedModules, "Network"))
+local ClientData = safeRequire(findChildPath(clientFolder, "Modules", "ClientData"))
+local FlightPhase = safeRequire(findChildPath(clientFolder, "Modules", "FlightPhase"))
+local ReactBridge = safeRequire(findChildPath(clientFolder, "Interface", "Modules", "ReactBridge"))
+
+-- State & Lifecycle Tracking
+local alive = true
+local connections: { RBXScriptConnection } = {}
+local activeHighlights: { Instance } = {}
+local themeBindings: { () -> () } = {}
+
+local function track(conn: RBXScriptConnection): RBXScriptConnection
+	table.insert(connections, conn)
+	return conn
+end
+
+local function formatNumber(n: number): string
+	local s = tostring(math.floor(n + 0.5))
+	local pos = #s % 3
+	if pos == 0 then
+		pos = 3
+	end
+	local parts = { string.sub(s, 1, pos) }
+	for i = pos + 1, #s, 3 do
+		table.insert(parts, string.sub(s, i, i + 2))
+	end
+	return table.concat(parts, ",")
+end
+
+local function getPlayerDataValue(key: string, defaultValue: any): any
+	if ClientData and type(ClientData.atoms) == "table" and type(ClientData.atoms.player_data) == "function" then
+		local ok, pd = pcall(ClientData.atoms.player_data)
+		if ok and type(pd) == "table" and pd[key] ~= nil then
+			return pd[key]
+		end
+	end
+	return defaultValue
+end
+
+local function getAirlineName(): string
+	if ClientData and type(ClientData.atoms) == "table" and type(ClientData.atoms.airlines_data) == "function" then
+		local ok, ad = pcall(ClientData.atoms.airlines_data)
+		if ok and type(ad) == "table" then
+			local first = ad[1] or ad["1"]
+			if type(first) == "table" and type(first.name) == "string" and first.name ~= "" then
+				return first.name
+			end
+		end
+	end
+	return LocalPlayer.DisplayName .. "'s Airline"
+end
+
+local function getFlightPhase(): string
+	if FlightPhase and type(FlightPhase.current) == "function" then
+		local ok, phase = pcall(FlightPhase.current)
+		if ok and type(phase) == "string" then
+			return phase
+		end
+	end
+	return "Airport"
+end
+
+-- Themes (macOS Liquid Glass Palettes)
+type ThemePalette = {
+	Name: string,
+	WindowBg: Color3,
+	SidebarBg: Color3,
+	HeaderBg: Color3,
+	CardBg: Color3,
+	InputBg: Color3,
+	Accent: Color3,
+	AccentText: Color3,
+	TextPrimary: Color3,
+	TextSecondary: Color3,
+	TextMuted: Color3,
+	RimTop: Color3,
+	RimBottom: Color3,
+	Divider: Color3,
+	HoverBg: Color3,
+	Success: Color3,
+	Warning: Color3,
+	Danger: Color3,
+	ShadowColor: Color3,
+	GlassTintOffset: number,
+}
+
+local THEMES: { [string]: ThemePalette } = {
+	["Obsidian Glass"] = {
+		Name = "Obsidian Glass",
+		WindowBg = Color3.fromRGB(20, 23, 32),
+		SidebarBg = Color3.fromRGB(14, 16, 23),
+		HeaderBg = Color3.fromRGB(24, 28, 38),
+		CardBg = Color3.fromRGB(32, 36, 48),
+		InputBg = Color3.fromRGB(16, 19, 27),
+		Accent = Color3.fromRGB(10, 132, 255),
+		AccentText = Color3.fromRGB(255, 255, 255),
+		TextPrimary = Color3.fromRGB(245, 247, 250),
+		TextSecondary = Color3.fromRGB(196, 203, 214),
+		TextMuted = Color3.fromRGB(134, 144, 162),
+		RimTop = Color3.fromRGB(255, 255, 255),
+		RimBottom = Color3.fromRGB(80, 92, 118),
+		Divider = Color3.fromRGB(255, 255, 255),
+		HoverBg = Color3.fromRGB(52, 58, 76),
+		Success = Color3.fromRGB(48, 209, 88),
+		Warning = Color3.fromRGB(255, 159, 10),
+		Danger = Color3.fromRGB(255, 69, 58),
+		ShadowColor = Color3.fromRGB(0, 0, 0),
+		GlassTintOffset = 0,
+	},
+	["Liquid Frost"] = {
+		Name = "Liquid Frost",
+		WindowBg = Color3.fromRGB(236, 241, 248),
+		SidebarBg = Color3.fromRGB(224, 231, 242),
+		HeaderBg = Color3.fromRGB(244, 247, 252),
+		CardBg = Color3.fromRGB(255, 255, 255),
+		InputBg = Color3.fromRGB(230, 236, 245),
+		Accent = Color3.fromRGB(0, 122, 255),
+		AccentText = Color3.fromRGB(255, 255, 255),
+		TextPrimary = Color3.fromRGB(18, 24, 38),
+		TextSecondary = Color3.fromRGB(55, 65, 81),
+		TextMuted = Color3.fromRGB(107, 114, 128),
+		RimTop = Color3.fromRGB(255, 255, 255),
+		RimBottom = Color3.fromRGB(170, 185, 208),
+		Divider = Color3.fromRGB(140, 155, 178),
+		HoverBg = Color3.fromRGB(214, 224, 238),
+		Success = Color3.fromRGB(40, 185, 78),
+		Warning = Color3.fromRGB(230, 138, 0),
+		Danger = Color3.fromRGB(235, 64, 52),
+		ShadowColor = Color3.fromRGB(15, 23, 42),
+		GlassTintOffset = 0.04,
+	},
+	["Midnight Sky"] = {
+		Name = "Midnight Sky",
+		WindowBg = Color3.fromRGB(12, 20, 36),
+		SidebarBg = Color3.fromRGB(8, 14, 26),
+		HeaderBg = Color3.fromRGB(15, 25, 44),
+		CardBg = Color3.fromRGB(20, 34, 58),
+		InputBg = Color3.fromRGB(10, 17, 30),
+		Accent = Color3.fromRGB(56, 189, 248),
+		AccentText = Color3.fromRGB(8, 18, 32),
+		TextPrimary = Color3.fromRGB(240, 248, 255),
+		TextSecondary = Color3.fromRGB(186, 210, 234),
+		TextMuted = Color3.fromRGB(118, 148, 182),
+		RimTop = Color3.fromRGB(186, 230, 253),
+		RimBottom = Color3.fromRGB(30, 64, 108),
+		Divider = Color3.fromRGB(148, 203, 246),
+		HoverBg = Color3.fromRGB(30, 49, 82),
+		Success = Color3.fromRGB(52, 211, 153),
+		Warning = Color3.fromRGB(251, 191, 36),
+		Danger = Color3.fromRGB(248, 113, 113),
+		ShadowColor = Color3.fromRGB(0, 4, 12),
+		GlassTintOffset = 0,
+	},
+}
+
+local Config = {
+	ThemeName = "Obsidian Glass",
+	BlurEnabled = true,
+	BlurSize = 14,
+	GlassTransparency = 0.30,
+	Minimized = false,
+	Expanded = false,
+	NotifyOnPhaseChange = true,
+	NotifyOnSkybux = true,
+	NotifySound = true,
+	AutoNearbyPrompts = false,
+	HighlightCollectibles = false,
+	WalkSpeed = 16,
+}
+
+local function currentTheme(): ThemePalette
+	return THEMES[Config.ThemeName] or THEMES["Obsidian Glass"]
+end
+
+local function refreshTheme()
+	for _, fn in ipairs(themeBindings) do
+		pcall(fn)
+	end
+end
+
+local function bindTheme(fn: () -> ())
+	table.insert(themeBindings, fn)
+	fn()
+end
+
+-- ScreenGui Setup
+local guiParent: Instance? = nil
+if typeof(gethui) == "function" then
+	local ok, hui = pcall(gethui)
+	if ok and hui then
+		guiParent = hui
+	end
+end
+if not guiParent then
+	guiParent = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CabinCrewMacOSGlass"
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 100
+ScreenGui.Parent = guiParent
+
+-- Dedicated Background Glass Blur
+local BlurEffect = Instance.new("BlurEffect")
+BlurEffect.Name = "MacOSGlassBlur"
+BlurEffect.Enabled = true
+BlurEffect.Size = 0
+BlurEffect.Parent = Lighting
+
+local function tween(obj: Instance, duration: number, props: { [string]: any }, style: Enum.EasingStyle?, dir: Enum.EasingDirection?)
+	local info = TweenInfo.new(duration, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out)
+	local tw = TweenService:Create(obj, info, props)
+	tw:Play()
+	return tw
+end
+
+local function updateBlur()
+	local targetSize = if Config.BlurEnabled and not Config.Minimized then Config.BlurSize else 0
+	tween(BlurEffect, 0.28, { Size = targetSize })
+end
+
+-- Cleanup Function
+local function clearHighlights()
+	for _, h in ipairs(activeHighlights) do
+		if h and h.Parent then
+			h:Destroy()
+		end
+	end
+	table.clear(activeHighlights)
+end
+
+local function cleanup()
+	if not alive then
+		return
+	end
+	alive = false
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+	clearHighlights()
+	if BlurEffect and BlurEffect.Parent then
+		BlurEffect.Size = 0
+		BlurEffect:Destroy()
+	end
+	if ScreenGui and ScreenGui.Parent then
+		ScreenGui:Destroy()
+	end
+end
+genv._CCS_MacOS_Cleanup = cleanup
+
+-- Notification Sound
+local function playChime()
+	if not Config.NotifySound then
+		return
+	end
+	pcall(function()
+		local s = Instance.new("Sound")
+		s.SoundId = "rbxassetid://4590662766"
+		s.Volume = 0.25
+		s.Parent = SoundService
+		s:Play()
+		task.delay(2, function()
+			if s and s.Parent then
+				s:Destroy()
+			end
+		end)
+	end)
+end
+
+-- Notification Container (macOS Notification Center)
+local NotifyContainer = Instance.new("Frame")
+NotifyContainer.Name = "MacOSNotifications"
+NotifyContainer.AnchorPoint = Vector2.new(1, 0)
+NotifyContainer.Position = UDim2.new(1, -20, 0, 56)
+NotifyContainer.Size = UDim2.new(0, 344, 1, -80)
+NotifyContainer.BackgroundTransparency = 1
+NotifyContainer.Parent = ScreenGui
+
+local NotifyLayout = Instance.new("UIListLayout")
+NotifyLayout.FillDirection = Enum.FillDirection.Vertical
+NotifyLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+NotifyLayout.VerticalAlignment = Enum.VerticalAlignment.Top
+NotifyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+NotifyLayout.Padding = UDim.new(0, 10)
+NotifyLayout.Parent = NotifyContainer
+
+local notificationHistory: { { title: string, desc: string, time: string } } = {}
+local historyListeners: { () -> () } = {}
+local notifyOrder = 0
+
+local function sendMacNotification(title: string, description: string, lifetime: number?, kind: string?)
+	if not alive then
+		return
+	end
+	local duration = math.clamp(lifetime or 4.5, 1.5, 15)
+	local theme = currentTheme()
+	notifyOrder += 1
+
+	table.insert(notificationHistory, 1, {
+		title = title,
+		desc = description,
+		time = os.date("%H:%M:%S"),
+	})
+	while #notificationHistory > 8 do
+		table.remove(notificationHistory)
+	end
+	for _, fn in ipairs(historyListeners) do
+		pcall(fn)
+	end
+
+	playChime()
+
+	local accentColor = theme.Accent
+	local iconGlyph = "✈"
+	if kind == "success" then
+		accentColor = theme.Success
+		iconGlyph = "✓"
+	elseif kind == "warning" then
+		accentColor = theme.Warning
+		iconGlyph = "!"
+	elseif kind == "bell" then
+		iconGlyph = "◉"
+	end
+
+	local wrapper = Instance.new("Frame")
+	wrapper.Name = "ToastWrapper"
+	wrapper.BackgroundTransparency = 1
+	wrapper.Size = UDim2.new(1, 0, 0, 78)
+	wrapper.LayoutOrder = -notifyOrder
+	wrapper.Parent = NotifyContainer
+
+	local toast = Instance.new("TextButton")
+	toast.Name = "GlassToast"
+	toast.AutoButtonColor = false
+	toast.Text = ""
+	toast.Position = UDim2.new(1, 380, 0, 0)
+	toast.Size = UDim2.new(1, 0, 1, 0)
+	toast.BackgroundColor3 = theme.WindowBg
+	toast.BackgroundTransparency = math.clamp(Config.GlassTransparency - 0.08 + theme.GlassTintOffset, 0.08, 0.45)
+	toast.ClipsDescendants = true
+	toast.Parent = wrapper
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 14)
+	corner.Parent = toast
+
+	local grad = Instance.new("UIGradient")
+	grad.Rotation = 135
+	grad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0),
+		NumberSequenceKeypoint.new(1, 0.08),
+	})
+	grad.Parent = toast
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1
+	stroke.Transparency = 0.55
+	stroke.Color = theme.RimTop
+	stroke.Parent = toast
+
+	local strokeGrad = Instance.new("UIGradient")
+	strokeGrad.Rotation = 135
+	strokeGrad.Color = ColorSequence.new(theme.RimTop, theme.RimBottom)
+	strokeGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 0.25),
+		NumberSequenceKeypoint.new(1, 0.72),
+	})
+	strokeGrad.Parent = stroke
+
+	local badge = Instance.new("Frame")
+	badge.Position = UDim2.new(0, 12, 0.5, 0)
+	badge.AnchorPoint = Vector2.new(0, 0.5)
+	badge.Size = UDim2.fromOffset(38, 38)
+	badge.BackgroundColor3 = accentColor
+	badge.BackgroundTransparency = 0.12
+	badge.Parent = toast
+
+	local badgeCorner = Instance.new("UICorner")
+	badgeCorner.CornerRadius = UDim.new(0, 10)
+	badgeCorner.Parent = badge
+
+	local badgeLabel = Instance.new("TextLabel")
+	badgeLabel.BackgroundTransparency = 1
+	badgeLabel.Size = UDim2.fromScale(1, 1)
+	badgeLabel.Text = iconGlyph
+	badgeLabel.Font = Enum.Font.GothamBold
+	badgeLabel.TextSize = 18
+	badgeLabel.TextColor3 = Color3.new(1, 1, 1)
+	badgeLabel.Parent = badge
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Position = UDim2.new(0, 62, 0, 11)
+	titleLbl.Size = UDim2.new(1, -110, 0, 18)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 13
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	titleLbl.Text = title
+	titleLbl.TextColor3 = theme.TextPrimary
+	titleLbl.Parent = toast
+
+	local nowLbl = Instance.new("TextLabel")
+	nowLbl.BackgroundTransparency = 1
+	nowLbl.Position = UDim2.new(1, -50, 0, 11)
+	nowLbl.Size = UDim2.new(0, 38, 0, 18)
+	nowLbl.Font = Enum.Font.GothamMedium
+	nowLbl.TextSize = 11
+	nowLbl.TextXAlignment = Enum.TextXAlignment.Right
+	nowLbl.Text = "now"
+	nowLbl.TextColor3 = theme.TextMuted
+	nowLbl.Parent = toast
+
+	local descLbl = Instance.new("TextLabel")
+	descLbl.BackgroundTransparency = 1
+	descLbl.Position = UDim2.new(0, 62, 0, 30)
+	descLbl.Size = UDim2.new(1, -74, 0, 36)
+	descLbl.Font = Enum.Font.Gotham
+	descLbl.TextSize = 12
+	descLbl.TextWrapped = true
+	descLbl.TextXAlignment = Enum.TextXAlignment.Left
+	descLbl.TextYAlignment = Enum.TextYAlignment.Top
+	descLbl.TextTruncate = Enum.TextTruncate.AtEnd
+	descLbl.Text = description
+	descLbl.TextColor3 = theme.TextSecondary
+	descLbl.Parent = toast
+
+	local progressTrack = Instance.new("Frame")
+	progressTrack.AnchorPoint = Vector2.new(0, 1)
+	progressTrack.Position = UDim2.new(0, 0, 1, 0)
+	progressTrack.Size = UDim2.new(1, 0, 0, 2)
+	progressTrack.BackgroundColor3 = accentColor
+	progressTrack.BackgroundTransparency = 0.25
+	progressTrack.BorderSizePixel = 0
+	progressTrack.Parent = toast
+
+	tween(toast, 0.35, { Position = UDim2.new(0, 0, 0, 0) }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	tween(progressTrack, duration, { Size = UDim2.new(0, 0, 0, 2) }, Enum.EasingStyle.Linear)
+
+	local dismissed = false
+	local function dismiss()
+		if dismissed then
+			return
+		end
+		dismissed = true
+		local out = tween(toast, 0.25, { Position = UDim2.new(1, 380, 0, 0) }, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
+		out.Completed:Connect(function()
+			tween(wrapper, 0.16, { Size = UDim2.new(1, 0, 0, 0) }).Completed:Connect(function()
+				if wrapper and wrapper.Parent then
+					wrapper:Destroy()
+				end
+			end)
+		end)
+	end
+
+	toast.MouseButton1Click:Connect(dismiss)
+	task.delay(duration, dismiss)
+end
+
+-- Main macOS Window Container
+local COMPACT_SIZE = UDim2.fromOffset(780, 500)
+local EXPANDED_SIZE = UDim2.fromOffset(940, 600)
+
+local WindowAnchor = Instance.new("Frame")
+WindowAnchor.Name = "WindowAnchor"
+WindowAnchor.AnchorPoint = Vector2.new(0.5, 0.5)
+WindowAnchor.Position = UDim2.fromScale(0.5, 0.5)
+WindowAnchor.Size = COMPACT_SIZE
+WindowAnchor.BackgroundTransparency = 1
+WindowAnchor.Parent = ScreenGui
+
+local MainGlass = Instance.new("Frame")
+MainGlass.Name = "MainGlass"
+MainGlass.Size = UDim2.fromScale(1, 1)
+MainGlass.ClipsDescendants = true
+MainGlass.BorderSizePixel = 0
+MainGlass.ZIndex = 2
+MainGlass.Parent = WindowAnchor
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 16)
+MainCorner.Parent = MainGlass
+
+local MainGrad = Instance.new("UIGradient")
+MainGrad.Rotation = 135
+MainGrad.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0),
+	NumberSequenceKeypoint.new(0.5, 0.04),
+	NumberSequenceKeypoint.new(1, 0.1),
+})
+MainGrad.Parent = MainGlass
+
+local MainRim = Instance.new("UIStroke")
+MainRim.Thickness = 1.3
+MainRim.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+MainRim.Parent = MainGlass
+
+local MainRimGrad = Instance.new("UIGradient")
+MainRimGrad.Rotation = 135
+MainRimGrad.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0.16),
+	NumberSequenceKeypoint.new(0.5, 0.56),
+	NumberSequenceKeypoint.new(1, 0.72),
+})
+MainRimGrad.Parent = MainRim
+
+-- Outer soft bezel ring (clean macOS elevation without stepped dark boxes)
+local OuterShadow = Instance.new("Frame")
+OuterShadow.Name = "OuterShadow"
+OuterShadow.AnchorPoint = Vector2.new(0.5, 0.5)
+OuterShadow.Position = UDim2.new(0.5, 0, 0.5, 3)
+OuterShadow.Size = UDim2.new(1, 6, 1, 6)
+OuterShadow.BackgroundTransparency = 1
+OuterShadow.ZIndex = 1
+OuterShadow.Parent = WindowAnchor
+
+local OuterCorner = Instance.new("UICorner")
+OuterCorner.CornerRadius = UDim.new(0, 19)
+OuterCorner.Parent = OuterShadow
+
+local OuterStroke = Instance.new("UIStroke")
+OuterStroke.Thickness = 4
+OuterStroke.Transparency = 0.84
+OuterStroke.Parent = OuterShadow
+
+-- Subtle glass sheen overlay at top
+local TopSheen = Instance.new("Frame")
+TopSheen.Name = "TopSheen"
+TopSheen.Size = UDim2.new(1, 0, 0, 120)
+TopSheen.BackgroundColor3 = Color3.new(1, 1, 1)
+TopSheen.BackgroundTransparency = 0.92
+TopSheen.BorderSizePixel = 0
+TopSheen.ZIndex = 2
+TopSheen.Parent = MainGlass
+
+local SheenGrad = Instance.new("UIGradient")
+SheenGrad.Rotation = 90
+SheenGrad.Transparency = NumberSequence.new({
+	NumberSequenceKeypoint.new(0, 0),
+	NumberSequenceKeypoint.new(1, 1),
+})
+SheenGrad.Parent = TopSheen
+
+-- Frosted Left Sidebar
+local SIDEBAR_WIDTH = 208
+
+local Sidebar = Instance.new("Frame")
+Sidebar.Name = "Sidebar"
+Sidebar.Size = UDim2.new(0, SIDEBAR_WIDTH, 1, 0)
+Sidebar.BorderSizePixel = 0
+Sidebar.ZIndex = 3
+Sidebar.Parent = MainGlass
+
+local SidebarDivider = Instance.new("Frame")
+SidebarDivider.Name = "SidebarDivider"
+SidebarDivider.Position = UDim2.new(0, SIDEBAR_WIDTH, 0, 0)
+SidebarDivider.Size = UDim2.new(0, 1, 1, 0)
+SidebarDivider.BorderSizePixel = 0
+SidebarDivider.ZIndex = 4
+SidebarDivider.Parent = MainGlass
+
+-- Traffic Lights (Red / Yellow / Green)
+local TrafficCluster = Instance.new("Frame")
+TrafficCluster.Name = "TrafficLights"
+TrafficCluster.Position = UDim2.fromOffset(16, 16)
+TrafficCluster.Size = UDim2.fromOffset(60, 16)
+TrafficCluster.BackgroundTransparency = 1
+TrafficCluster.ZIndex = 5
+TrafficCluster.Parent = Sidebar
+
+local trafficGlyphs: { TextLabel } = {}
+
+local function makeTrafficButton(order: number, color: Color3, glyph: string, onClick: () -> ())
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.fromOffset(13, 13)
+	btn.Position = UDim2.fromOffset((order - 1) * 20, 1)
+	btn.BackgroundColor3 = color
+	btn.Text = ""
+	btn.AutoButtonColor = false
+	btn.ZIndex = 6
+	btn.Parent = TrafficCluster
+
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(1, 0)
+	c.Parent = btn
+
+	local s = Instance.new("UIStroke")
+	s.Thickness = 1
+	s.Color = Color3.new(0, 0, 0)
+	s.Transparency = 0.78
+	s.Parent = btn
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.fromScale(1, 1)
+	lbl.Text = glyph
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 10
+	lbl.TextColor3 = Color3.fromRGB(40, 20, 20)
+	lbl.TextTransparency = 1
+	lbl.ZIndex = 7
+	lbl.Parent = btn
+	table.insert(trafficGlyphs, lbl)
+
+	btn.MouseButton1Click:Connect(onClick)
+	return btn
+end
+
+TrafficCluster.MouseEnter:Connect(function()
+	for _, g in ipairs(trafficGlyphs) do
+		tween(g, 0.12, { TextTransparency = 0.15 })
+	end
+end)
+
+TrafficCluster.MouseLeave:Connect(function()
+	for _, g in ipairs(trafficGlyphs) do
+		tween(g, 0.12, { TextTransparency = 1 })
+	end
+end)
+
+-- Minimized macOS Dock Pill
+local DockPill = Instance.new("TextButton")
+DockPill.Name = "MacOSDockPill"
+DockPill.AnchorPoint = Vector2.new(0.5, 1)
+DockPill.Position = UDim2.new(0.5, 0, 1, 70)
+DockPill.Size = UDim2.fromOffset(310, 40)
+DockPill.AutoButtonColor = false
+DockPill.Text = ""
+DockPill.Visible = false
+DockPill.ZIndex = 50
+DockPill.Parent = ScreenGui
+
+local DockCorner = Instance.new("UICorner")
+DockCorner.CornerRadius = UDim.new(1, 0)
+DockCorner.Parent = DockPill
+
+local DockStroke = Instance.new("UIStroke")
+DockStroke.Thickness = 1.2
+DockStroke.Parent = DockPill
+
+local DockLabel = Instance.new("TextLabel")
+DockLabel.BackgroundTransparency = 1
+DockLabel.Size = UDim2.fromScale(1, 1)
+DockLabel.Font = Enum.Font.GothamMedium
+DockLabel.TextSize = 13
+DockLabel.Text = "✈  Cabin Crew OS  •  Click to restore"
+DockLabel.ZIndex = 51
+DockLabel.Parent = DockPill
+
+local function setMinimized(minimized: boolean)
+	Config.Minimized = minimized
+	updateBlur()
+	if minimized then
+		tween(WindowAnchor, 0.24, { Position = UDim2.new(0.5, 0, 1.35, 0) }, Enum.EasingStyle.Quint, Enum.EasingDirection.In).Completed:Connect(function()
+			if Config.Minimized then
+				WindowAnchor.Visible = false
+			end
+		end)
+		DockPill.Visible = true
+		tween(DockPill, 0.3, { Position = UDim2.new(0.5, 0, 1, -18) }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	else
+		WindowAnchor.Visible = true
+		tween(DockPill, 0.2, { Position = UDim2.new(0.5, 0, 1, 70) }).Completed:Connect(function()
+			if not Config.Minimized then
+				DockPill.Visible = false
+			end
+		end)
+		tween(WindowAnchor, 0.32, { Position = UDim2.fromScale(0.5, 0.5) }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	end
+end
+
+DockPill.MouseButton1Click:Connect(function()
+	setMinimized(false)
+end)
+
+makeTrafficButton(1, Color3.fromRGB(255, 95, 87), "×", function()
+	cleanup()
+end)
+
+makeTrafficButton(2, Color3.fromRGB(254, 188, 46), "−", function()
+	setMinimized(true)
+end)
+
+makeTrafficButton(3, Color3.fromRGB(40, 200, 64), "+", function()
+	Config.Expanded = not Config.Expanded
+	local target = if Config.Expanded then EXPANDED_SIZE else COMPACT_SIZE
+	tween(WindowAnchor, 0.28, { Size = target }, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+end)
+
+-- Sidebar App Header & Live Status Card
+local AppBrand = Instance.new("TextLabel")
+AppBrand.BackgroundTransparency = 1
+AppBrand.Position = UDim2.fromOffset(16, 48)
+AppBrand.Size = UDim2.new(1, -32, 0, 22)
+AppBrand.Font = Enum.Font.GothamBold
+AppBrand.TextSize = 15
+AppBrand.TextXAlignment = Enum.TextXAlignment.Left
+AppBrand.Text = "✈  Cabin Crew OS"
+AppBrand.ZIndex = 4
+AppBrand.Parent = Sidebar
+
+local AppSub = Instance.new("TextLabel")
+AppSub.BackgroundTransparency = 1
+AppSub.Position = UDim2.fromOffset(16, 68)
+AppSub.Size = UDim2.new(1, -32, 0, 16)
+AppSub.Font = Enum.Font.Gotham
+AppSub.TextSize = 11
+AppSub.TextXAlignment = Enum.TextXAlignment.Left
+AppSub.Text = "macOS Liquid Glass"
+AppSub.ZIndex = 4
+AppSub.Parent = Sidebar
+
+local SidebarStatCard = Instance.new("Frame")
+SidebarStatCard.Position = UDim2.fromOffset(14, 94)
+SidebarStatCard.Size = UDim2.new(1, -28, 0, 74)
+SidebarStatCard.BorderSizePixel = 0
+SidebarStatCard.ZIndex = 4
+SidebarStatCard.Parent = Sidebar
+
+local StatCardCorner = Instance.new("UICorner")
+StatCardCorner.CornerRadius = UDim.new(0, 10)
+StatCardCorner.Parent = SidebarStatCard
+
+local StatCardStroke = Instance.new("UIStroke")
+StatCardStroke.Thickness = 1
+StatCardStroke.Transparency = 0.65
+StatCardStroke.Parent = SidebarStatCard
+
+local AirlineNameLbl = Instance.new("TextLabel")
+AirlineNameLbl.BackgroundTransparency = 1
+AirlineNameLbl.Position = UDim2.fromOffset(10, 8)
+AirlineNameLbl.Size = UDim2.new(1, -20, 0, 16)
+AirlineNameLbl.Font = Enum.Font.GothamBold
+AirlineNameLbl.TextSize = 12
+AirlineNameLbl.TextXAlignment = Enum.TextXAlignment.Left
+AirlineNameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+AirlineNameLbl.Text = getAirlineName()
+AirlineNameLbl.ZIndex = 5
+AirlineNameLbl.Parent = SidebarStatCard
+
+local SkybuxLbl = Instance.new("TextLabel")
+SkybuxLbl.BackgroundTransparency = 1
+SkybuxLbl.Position = UDim2.fromOffset(10, 27)
+SkybuxLbl.Size = UDim2.new(1, -20, 0, 16)
+SkybuxLbl.Font = Enum.Font.GothamMedium
+SkybuxLbl.TextSize = 12
+SkybuxLbl.TextXAlignment = Enum.TextXAlignment.Left
+SkybuxLbl.Text = "Skybux: $" .. formatNumber(tonumber(getPlayerDataValue("skybux", 0)) or 0)
+SkybuxLbl.ZIndex = 5
+SkybuxLbl.Parent = SidebarStatCard
+
+local PhaseDot = Instance.new("Frame")
+PhaseDot.Position = UDim2.fromOffset(10, 51)
+PhaseDot.Size = UDim2.fromOffset(8, 8)
+PhaseDot.BorderSizePixel = 0
+PhaseDot.ZIndex = 5
+PhaseDot.Parent = SidebarStatCard
+local DotCorner = Instance.new("UICorner")
+DotCorner.CornerRadius = UDim.new(1, 0)
+DotCorner.Parent = PhaseDot
+
+local PhaseLbl = Instance.new("TextLabel")
+PhaseLbl.BackgroundTransparency = 1
+PhaseLbl.Position = UDim2.fromOffset(23, 47)
+PhaseLbl.Size = UDim2.new(1, -33, 0, 16)
+PhaseLbl.Font = Enum.Font.Gotham
+PhaseLbl.TextSize = 11
+PhaseLbl.TextXAlignment = Enum.TextXAlignment.Left
+PhaseLbl.Text = "Phase: " .. getFlightPhase()
+PhaseLbl.ZIndex = 5
+PhaseLbl.Parent = SidebarStatCard
+
+-- Sidebar Navigation List
+local NavContainer = Instance.new("Frame")
+NavContainer.BackgroundTransparency = 1
+NavContainer.Position = UDim2.fromOffset(12, 182)
+NavContainer.Size = UDim2.new(1, -24, 1, -220)
+NavContainer.ZIndex = 4
+NavContainer.Parent = Sidebar
+
+local NavLayout = Instance.new("UIListLayout")
+NavLayout.FillDirection = Enum.FillDirection.Vertical
+NavLayout.SortOrder = Enum.SortOrder.LayoutOrder
+NavLayout.Padding = UDim.new(0, 5)
+NavLayout.Parent = NavContainer
+
+local KeybindHint = Instance.new("TextLabel")
+KeybindHint.BackgroundTransparency = 1
+KeybindHint.AnchorPoint = Vector2.new(0, 1)
+KeybindHint.Position = UDim2.new(0, 16, 1, -12)
+KeybindHint.Size = UDim2.new(1, -32, 0, 18)
+KeybindHint.Font = Enum.Font.Gotham
+KeybindHint.TextSize = 11
+KeybindHint.TextXAlignment = Enum.TextXAlignment.Left
+KeybindHint.Text = "RightCtrl  •  Hide / Show"
+KeybindHint.ZIndex = 4
+KeybindHint.Parent = Sidebar
+
+-- Right Main Content Area
+local ContentShell = Instance.new("Frame")
+ContentShell.Name = "ContentShell"
+ContentShell.Position = UDim2.new(0, SIDEBAR_WIDTH + 1, 0, 0)
+ContentShell.Size = UDim2.new(1, -(SIDEBAR_WIDTH + 1), 1, 0)
+ContentShell.BackgroundTransparency = 1
+ContentShell.ZIndex = 3
+ContentShell.Parent = MainGlass
+
+local HeaderBar = Instance.new("Frame")
+HeaderBar.Name = "HeaderBar"
+HeaderBar.Size = UDim2.new(1, 0, 0, 52)
+HeaderBar.BorderSizePixel = 0
+HeaderBar.ZIndex = 4
+HeaderBar.Parent = ContentShell
+
+local HeaderDivider = Instance.new("Frame")
+HeaderDivider.Position = UDim2.new(0, 0, 0, 52)
+HeaderDivider.Size = UDim2.new(1, 0, 0, 1)
+HeaderDivider.BorderSizePixel = 0
+HeaderDivider.ZIndex = 4
+HeaderDivider.Parent = ContentShell
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Position = UDim2.fromOffset(20, 0)
+HeaderTitle.Size = UDim2.new(1, -180, 1, 0)
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 16
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.Text = "Overview"
+HeaderTitle.ZIndex = 5
+HeaderTitle.Parent = HeaderBar
+
+local HeaderQuickNotify = Instance.new("TextButton")
+HeaderQuickNotify.AnchorPoint = Vector2.new(1, 0.5)
+HeaderQuickNotify.Position = UDim2.new(1, -16, 0.5, 0)
+HeaderQuickNotify.Size = UDim2.fromOffset(126, 28)
+HeaderQuickNotify.AutoButtonColor = false
+HeaderQuickNotify.Font = Enum.Font.GothamMedium
+HeaderQuickNotify.TextSize = 12
+HeaderQuickNotify.Text = "◉  Send Alert"
+HeaderQuickNotify.ZIndex = 5
+HeaderQuickNotify.Parent = HeaderBar
+
+local QuickNotifyCorner = Instance.new("UICorner")
+QuickNotifyCorner.CornerRadius = UDim.new(0, 8)
+QuickNotifyCorner.Parent = HeaderQuickNotify
+
+local PageContainer = Instance.new("Frame")
+PageContainer.BackgroundTransparency = 1
+PageContainer.Position = UDim2.new(0, 0, 0, 53)
+PageContainer.Size = UDim2.new(1, 0, 1, -53)
+PageContainer.ZIndex = 3
+PageContainer.Parent = ContentShell
+
+-- Smooth Dragging on HeaderBar + Top of Sidebar
+local function enableDrag(handle: GuiObject)
+	local dragging = false
+	local dragStart = Vector2.zero
+	local startPos = UDim2.new()
+
+	track(handle.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = Vector2.new(input.Position.X, input.Position.Y)
+			startPos = WindowAnchor.Position
+		end
+	end))
+
+	track(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if not dragging then
+			return
+		end
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			local delta = Vector2.new(input.Position.X, input.Position.Y) - dragStart
+			WindowAnchor.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end))
+
+	track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+end
+
+enableDrag(HeaderBar)
+enableDrag(Sidebar)
+
+-- Global Theme Bindings for Chrome
+bindTheme(function()
+	local th = currentTheme()
+	local trans = math.clamp(Config.GlassTransparency + th.GlassTintOffset, 0.08, 0.58)
+	MainGlass.BackgroundColor3 = th.WindowBg
+	MainGlass.BackgroundTransparency = trans
+	MainRim.Color = th.RimTop
+	MainRimGrad.Color = ColorSequence.new(th.RimTop, th.RimBottom)
+	OuterStroke.Color = th.ShadowColor
+	Sidebar.BackgroundColor3 = th.SidebarBg
+	Sidebar.BackgroundTransparency = math.clamp(trans - 0.04, 0.06, 0.55)
+	SidebarDivider.BackgroundColor3 = th.Divider
+	SidebarDivider.BackgroundTransparency = 0.85
+	HeaderBar.BackgroundColor3 = th.HeaderBg
+	HeaderBar.BackgroundTransparency = math.clamp(trans + 0.06, 0.1, 0.72)
+	HeaderDivider.BackgroundColor3 = th.Divider
+	HeaderDivider.BackgroundTransparency = 0.85
+	HeaderTitle.TextColor3 = th.TextPrimary
+	AppBrand.TextColor3 = th.TextPrimary
+	AppSub.TextColor3 = th.TextMuted
+	KeybindHint.TextColor3 = th.TextMuted
+
+	SidebarStatCard.BackgroundColor3 = th.CardBg
+	SidebarStatCard.BackgroundTransparency = math.clamp(trans + 0.12, 0.12, 0.7)
+	StatCardStroke.Color = th.RimTop
+	AirlineNameLbl.TextColor3 = th.TextPrimary
+	SkybuxLbl.TextColor3 = th.TextSecondary
+	PhaseLbl.TextColor3 = th.TextMuted
+	PhaseDot.BackgroundColor3 = th.Success
+
+	HeaderQuickNotify.BackgroundColor3 = th.Accent
+	HeaderQuickNotify.TextColor3 = th.AccentText
+
+	DockPill.BackgroundColor3 = th.WindowBg
+	DockPill.BackgroundTransparency = math.clamp(trans - 0.04, 0.08, 0.45)
+	DockStroke.Color = th.RimTop
+	DockStroke.Transparency = 0.45
+	DockLabel.TextColor3 = th.TextPrimary
+end)
+
+-- UI Component Builders (macOS Glass Cards, Buttons, Toggles, Sliders, Inputs)
+local pages: { [string]: ScrollingFrame } = {}
+local navButtons: { [string]: { btn: TextButton, lbl: TextLabel } } = {}
+local activeTabName = "Overview"
+
+local function selectTab(name: string)
+	activeTabName = name
+	HeaderTitle.Text = name
+	for tabName, page in pairs(pages) do
+		page.Visible = (tabName == name)
+	end
+	local th = currentTheme()
+	for tabName, item in pairs(navButtons) do
+		local isSelected = (tabName == name)
+		tween(item.btn, 0.16, {
+			BackgroundTransparency = if isSelected then 0.16 else 1,
+			BackgroundColor3 = if isSelected then th.Accent else th.HoverBg,
+		})
+		item.lbl.TextColor3 = if isSelected then th.AccentText else th.TextSecondary
+		item.lbl.Font = if isSelected then Enum.Font.GothamBold else Enum.Font.GothamMedium
+	end
+end
+
+local function createTab(order: number, icon: string, name: string): ScrollingFrame
+	local navBtn = Instance.new("TextButton")
+	navBtn.Name = "Nav_" .. name
+	navBtn.Size = UDim2.new(1, 0, 0, 34)
+	navBtn.AutoButtonColor = false
+	navBtn.Text = ""
+	navBtn.BackgroundTransparency = 1
+	navBtn.LayoutOrder = order
+	navBtn.ZIndex = 5
+	navBtn.Parent = NavContainer
+
+	local navCorner = Instance.new("UICorner")
+	navCorner.CornerRadius = UDim.new(0, 8)
+	navCorner.Parent = navBtn
+
+	local navLbl = Instance.new("TextLabel")
+	navLbl.BackgroundTransparency = 1
+	navLbl.Position = UDim2.fromOffset(12, 0)
+	navLbl.Size = UDim2.new(1, -20, 1, 0)
+	navLbl.Font = Enum.Font.GothamMedium
+	navLbl.TextSize = 13
+	navLbl.TextXAlignment = Enum.TextXAlignment.Left
+	navLbl.Text = icon .. "   " .. name
+	navLbl.ZIndex = 6
+	navLbl.Parent = navBtn
+
+	navButtons[name] = { btn = navBtn, lbl = navLbl }
+
+	navBtn.MouseEnter:Connect(function()
+		if activeTabName ~= name then
+			tween(navBtn, 0.12, { BackgroundTransparency = 0.72, BackgroundColor3 = currentTheme().HoverBg })
+		end
+	end)
+	navBtn.MouseLeave:Connect(function()
+		if activeTabName ~= name then
+			tween(navBtn, 0.12, { BackgroundTransparency = 1 })
+		end
+	end)
+	navBtn.MouseButton1Click:Connect(function()
+		selectTab(name)
+	end)
+
+	local page = Instance.new("ScrollingFrame")
+	page.Name = "Page_" .. name
+	page.Size = UDim2.fromScale(1, 1)
+	page.BackgroundTransparency = 1
+	page.BorderSizePixel = 0
+	page.ScrollBarThickness = 4
+	page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	page.CanvasSize = UDim2.new(0, 0, 0, 0)
+	page.Visible = false
+	page.ZIndex = 4
+	page.Parent = PageContainer
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 16)
+	pad.PaddingBottom = UDim.new(0, 20)
+	pad.PaddingLeft = UDim.new(0, 18)
+	pad.PaddingRight = UDim.new(0, 18)
+	pad.Parent = page
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 12)
+	layout.Parent = page
+
+	bindTheme(function()
+		local th = currentTheme()
+		page.ScrollBarImageColor3 = th.TextMuted
+		local isSelected = (activeTabName == name)
+		navBtn.BackgroundColor3 = if isSelected then th.Accent else th.HoverBg
+		navBtn.BackgroundTransparency = if isSelected then 0.16 else 1
+		navLbl.TextColor3 = if isSelected then th.AccentText else th.TextSecondary
+	end)
+
+	pages[name] = page
+	return page
+end
+
+local function createCard(parent: Instance, order: number, title: string, subtitle: string?): Frame
+	local card = Instance.new("Frame")
+	card.Name = "Card_" .. title
+	card.Size = UDim2.new(1, 0, 0, 0)
+	card.AutomaticSize = Enum.AutomaticSize.Y
+	card.BorderSizePixel = 0
+	card.LayoutOrder = order
+	card.ZIndex = 4
+	card.Parent = parent
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = card
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1
+	stroke.Transparency = 0.68
+	stroke.Parent = card
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 14)
+	pad.PaddingBottom = UDim.new(0, 14)
+	pad.PaddingLeft = UDim.new(0, 14)
+	pad.PaddingRight = UDim.new(0, 14)
+	pad.Parent = card
+
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Vertical
+	layout.SortOrder = Enum.SortOrder.LayoutOrder
+	layout.Padding = UDim.new(0, 8)
+	layout.Parent = card
+
+	local titleLbl = Instance.new("TextLabel")
+	titleLbl.BackgroundTransparency = 1
+	titleLbl.Size = UDim2.new(1, 0, 0, 18)
+	titleLbl.Font = Enum.Font.GothamBold
+	titleLbl.TextSize = 14
+	titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+	titleLbl.Text = title
+	titleLbl.LayoutOrder = 1
+	titleLbl.ZIndex = 5
+	titleLbl.Parent = card
+
+	local subLbl: TextLabel? = nil
+	if subtitle and subtitle ~= "" then
+		local s = Instance.new("TextLabel")
+		s.BackgroundTransparency = 1
+		s.Size = UDim2.new(1, 0, 0, 0)
+		s.AutomaticSize = Enum.AutomaticSize.Y
+		s.Font = Enum.Font.Gotham
+		s.TextSize = 12
+		s.TextWrapped = true
+		s.TextXAlignment = Enum.TextXAlignment.Left
+		s.Text = subtitle
+		s.LayoutOrder = 2
+		s.ZIndex = 5
+		s.Parent = card
+		subLbl = s
+	end
+
+	bindTheme(function()
+		local th = currentTheme()
+		card.BackgroundColor3 = th.CardBg
+		card.BackgroundTransparency = math.clamp(Config.GlassTransparency + 0.14 + th.GlassTintOffset, 0.12, 0.68)
+		stroke.Color = th.RimTop
+		titleLbl.TextColor3 = th.TextPrimary
+		if subLbl then
+			subLbl.TextColor3 = th.TextMuted
+		end
+	end)
+
+	return card
+end
+
+local function createButton(parent: Instance, order: number, text: string, primary: boolean, onClick: () -> ()): TextButton
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.AutoButtonColor = false
+	btn.Font = Enum.Font.GothamMedium
+	btn.TextSize = 13
+	btn.Text = text
+	btn.LayoutOrder = order
+	btn.ZIndex = 5
+	btn.Parent = parent
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = btn
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1
+	stroke.Transparency = if primary then 0.82 else 0.68
+	stroke.Parent = btn
+
+	bindTheme(function()
+		local th = currentTheme()
+		btn.BackgroundColor3 = if primary then th.Accent else th.HoverBg
+		btn.BackgroundTransparency = if primary then 0.08 else 0.45
+		btn.TextColor3 = if primary then th.AccentText else th.TextPrimary
+		stroke.Color = th.RimTop
+	end)
+
+	btn.MouseEnter:Connect(function()
+		tween(btn, 0.1, { BackgroundTransparency = if primary then 0 else 0.22 })
+	end)
+	btn.MouseLeave:Connect(function()
+		tween(btn, 0.1, { BackgroundTransparency = if primary then 0.08 else 0.45 })
+	end)
+	btn.MouseButton1Click:Connect(function()
+		task.spawn(onClick)
+	end)
+
+	return btn
+end
+
+local function createButtonGrid(parent: Instance, order: number, items: { { label: string, primary: boolean?, onClick: () -> () } }): Frame
+	local gridFrame = Instance.new("Frame")
+	gridFrame.BackgroundTransparency = 1
+	gridFrame.Size = UDim2.new(1, 0, 0, 0)
+	gridFrame.AutomaticSize = Enum.AutomaticSize.Y
+	gridFrame.LayoutOrder = order
+	gridFrame.ZIndex = 5
+	gridFrame.Parent = parent
+
+	local grid = Instance.new("UIGridLayout")
+	grid.CellSize = UDim2.new(0.49, 0, 0, 34)
+	grid.CellPadding = UDim2.new(0.02, 0, 0, 8)
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.Parent = gridFrame
+
+	for i, item in ipairs(items) do
+		createButton(gridFrame, i, item.label, item.primary == true, item.onClick)
+	end
+
+	return gridFrame
+end
+
+local function createToggle(parent: Instance, order: number, labelText: string, initial: boolean, onChanged: (boolean) -> ())
+	local row = Instance.new("TextButton")
+	row.Size = UDim2.new(1, 0, 0, 32)
+	row.BackgroundTransparency = 1
+	row.Text = ""
+	row.AutoButtonColor = false
+	row.LayoutOrder = order
+	row.ZIndex = 5
+	row.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, -54, 1, 0)
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = labelText
+	lbl.ZIndex = 6
+	lbl.Parent = row
+
+	local pill = Instance.new("Frame")
+	pill.AnchorPoint = Vector2.new(1, 0.5)
+	pill.Position = UDim2.new(1, 0, 0.5, 0)
+	pill.Size = UDim2.fromOffset(42, 22)
+	pill.BorderSizePixel = 0
+	pill.ZIndex = 6
+	pill.Parent = row
+
+	local pillCorner = Instance.new("UICorner")
+	pillCorner.CornerRadius = UDim.new(1, 0)
+	pillCorner.Parent = pill
+
+	local knob = Instance.new("Frame")
+	knob.AnchorPoint = Vector2.new(0, 0.5)
+	knob.Size = UDim2.fromOffset(18, 18)
+	knob.Position = if initial then UDim2.new(1, -20, 0.5, 0) else UDim2.new(0, 2, 0.5, 0)
+	knob.BackgroundColor3 = Color3.new(1, 1, 1)
+	knob.BorderSizePixel = 0
+	knob.ZIndex = 7
+	knob.Parent = pill
+
+	local knobCorner = Instance.new("UICorner")
+	knobCorner.CornerRadius = UDim.new(1, 0)
+	knobCorner.Parent = knob
+
+	local state = initial
+	local function render()
+		local th = currentTheme()
+		lbl.TextColor3 = th.TextPrimary
+		tween(pill, 0.16, {
+			BackgroundColor3 = if state then th.Success else th.HoverBg,
+			BackgroundTransparency = if state then 0.05 else 0.2,
+		})
+		tween(knob, 0.16, {
+			Position = if state then UDim2.new(1, -20, 0.5, 0) else UDim2.new(0, 2, 0.5, 0),
+		})
+	end
+
+	bindTheme(render)
+
+	row.MouseButton1Click:Connect(function()
+		state = not state
+		render()
+		task.spawn(onChanged, state)
+	end)
+end
+
+local function createSlider(parent: Instance, order: number, labelText: string, minVal: number, maxVal: number, initial: number, suffix: string, onChanged: (number) -> ())
+	local container = Instance.new("Frame")
+	container.BackgroundTransparency = 1
+	container.Size = UDim2.new(1, 0, 0, 44)
+	container.LayoutOrder = order
+	container.ZIndex = 5
+	container.Parent = parent
+
+	local lbl = Instance.new("TextLabel")
+	lbl.BackgroundTransparency = 1
+	lbl.Size = UDim2.new(1, -70, 0, 18)
+	lbl.Font = Enum.Font.GothamMedium
+	lbl.TextSize = 13
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = labelText
+	lbl.ZIndex = 6
+	lbl.Parent = container
+
+	local valLbl = Instance.new("TextLabel")
+	valLbl.BackgroundTransparency = 1
+	valLbl.Position = UDim2.new(1, -70, 0, 0)
+	valLbl.Size = UDim2.new(0, 70, 0, 18)
+	valLbl.Font = Enum.Font.GothamBold
+	valLbl.TextSize = 12
+	valLbl.TextXAlignment = Enum.TextXAlignment.Right
+	valLbl.Text = tostring(initial) .. suffix
+	valLbl.ZIndex = 6
+	valLbl.Parent = container
+
+	local trackBar = Instance.new("TextButton")
+	trackBar.Text = ""
+	trackBar.AutoButtonColor = false
+	trackBar.Position = UDim2.new(0, 0, 0, 26)
+	trackBar.Size = UDim2.new(1, 0, 0, 8)
+	trackBar.BorderSizePixel = 0
+	trackBar.ZIndex = 6
+	trackBar.Parent = container
+
+	local tc = Instance.new("UICorner")
+	tc.CornerRadius = UDim.new(1, 0)
+	tc.Parent = trackBar
+
+	local fill = Instance.new("Frame")
+	fill.Size = UDim2.fromScale(math.clamp((initial - minVal) / (maxVal - minVal), 0, 1), 1)
+	fill.BorderSizePixel = 0
+	fill.ZIndex = 7
+	fill.Parent = trackBar
+
+	local fc = Instance.new("UICorner")
+	fc.CornerRadius = UDim.new(1, 0)
+	fc.Parent = fill
+
+	local thumb = Instance.new("Frame")
+	thumb.AnchorPoint = Vector2.new(0.5, 0.5)
+	thumb.Position = UDim2.new(fill.Size.X.Scale, 0, 0.5, 0)
+	thumb.Size = UDim2.fromOffset(14, 14)
+	thumb.BackgroundColor3 = Color3.new(1, 1, 1)
+	thumb.BorderSizePixel = 0
+	thumb.ZIndex = 8
+	thumb.Parent = trackBar
+
+	local thc = Instance.new("UICorner")
+	thc.CornerRadius = UDim.new(1, 0)
+	thc.Parent = thumb
+
+	bindTheme(function()
+		local th = currentTheme()
+		lbl.TextColor3 = th.TextPrimary
+		valLbl.TextColor3 = th.Accent
+		trackBar.BackgroundColor3 = th.InputBg
+		trackBar.BackgroundTransparency = 0.2
+		fill.BackgroundColor3 = th.Accent
+	end)
+
+	local dragging = false
+	local function setFromX(x: number)
+		local absPos = trackBar.AbsolutePosition.X
+		local absSize = math.max(trackBar.AbsoluteSize.X, 1)
+		local alpha = math.clamp((x - absPos) / absSize, 0, 1)
+		local val = math.round(minVal + (maxVal - minVal) * alpha)
+		local norm = (val - minVal) / (maxVal - minVal)
+		fill.Size = UDim2.fromScale(norm, 1)
+		thumb.Position = UDim2.new(norm, 0, 0.5, 0)
+		valLbl.Text = tostring(val) .. suffix
+		onChanged(val)
+	end
+
+	track(trackBar.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			setFromX(input.Position.X)
+		end
+	end))
+	track(UserInputService.InputChanged:Connect(function(input: InputObject)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			setFromX(input.Position.X)
+		end
+	end))
+	track(UserInputService.InputEnded:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end))
+end
+
+local function createTextBox(parent: Instance, order: number, placeholder: string, initialText: string): TextBox
+	local box = Instance.new("TextBox")
+	box.Size = UDim2.new(1, 0, 0, 34)
+	box.ClearTextOnFocus = false
+	box.Font = Enum.Font.Gotham
+	box.TextSize = 13
+	box.TextXAlignment = Enum.TextXAlignment.Left
+	box.PlaceholderText = placeholder
+	box.Text = initialText
+	box.LayoutOrder = order
+	box.ZIndex = 5
+	box.Parent = parent
+
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 10)
+	pad.PaddingRight = UDim.new(0, 10)
+	pad.Parent = box
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 8)
+	corner.Parent = box
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Thickness = 1
+	stroke.Transparency = 0.65
+	stroke.Parent = box
+
+	bindTheme(function()
+		local th = currentTheme()
+		box.BackgroundColor3 = th.InputBg
+		box.BackgroundTransparency = 0.22
+		box.TextColor3 = th.TextPrimary
+		box.PlaceholderColor3 = th.TextMuted
+		stroke.Color = th.RimTop
+	end)
+
+	return box
+end
+
+-- Game Helpers for Cabin Crew Simulator
+local function getCollectiblePrompts(): { { prompt: ProximityPrompt, pos: Vector3, objectText: string, actionText: string } }
+	local out = {}
+	local markers = workspace:FindFirstChild("AirportCollectibleMarkers")
+	if not markers then
+		return out
+	end
+	for _, d in ipairs(markers:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Enabled then
+			local parent = d.Parent
+			local pos: Vector3? = nil
+			if parent and parent:IsA("Attachment") then
+				pos = parent.WorldPosition
+			elseif parent and parent:IsA("BasePart") then
+				pos = parent.Position
+			end
+			if pos then
+				table.insert(out, {
+					prompt = d,
+					pos = pos,
+					objectText = d.ObjectText,
+					actionText = d.ActionText,
+				})
+			end
+		end
+	end
+	return out
+end
+
+local function refreshCollectibleHighlights()
+	clearHighlights()
+	if not Config.HighlightCollectibles then
+		return
+	end
+	local items = getCollectiblePrompts()
+	for _, item in ipairs(items) do
+		local target: Instance? = item.prompt.Parent
+		if target and target:IsA("Attachment") then
+			target = target.Parent
+		end
+		if target then
+			local hl = Instance.new("Highlight")
+			hl.Name = "MacOSCollectibleHL"
+			hl.FillColor = Color3.fromRGB(56, 189, 248)
+			hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+			hl.FillTransparency = 0.45
+			hl.OutlineTransparency = 0.1
+			hl.Adornee = target
+			hl.Parent = ScreenGui
+			table.insert(activeHighlights, hl)
+
+			local bb = Instance.new("BillboardGui")
+			bb.Size = UDim2.fromOffset(150, 32)
+			bb.StudsOffset = Vector3.new(0, 3.5, 0)
+			bb.AlwaysOnTop = true
+			bb.Adornee = target
+			bb.Parent = ScreenGui
+			table.insert(activeHighlights, bb)
+
+			local tag = Instance.new("TextLabel")
+			tag.Size = UDim2.fromScale(1, 1)
+			tag.BackgroundColor3 = Color3.fromRGB(15, 23, 42)
+			tag.BackgroundTransparency = 0.2
+			tag.Font = Enum.Font.GothamBold
+			tag.TextSize = 11
+			tag.TextColor3 = Color3.fromRGB(255, 255, 255)
+			tag.Text = item.objectText .. " • " .. item.actionText
+			tag.Parent = bb
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(0, 8)
+			c.Parent = tag
+		end
+	end
+end
+
+local function collectPrompts(onlyNearest: boolean)
+	local char = LocalPlayer.Character
+	local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+	if not hrp then
+		sendMacNotification("Character Missing", "Spawn into the airport first before collecting.", 4, "warning")
+		return
+	end
+	local items = getCollectiblePrompts()
+	if #items == 0 then
+		sendMacNotification("No Collectibles", "No active airport collectibles found right now.", 4, "warning")
+		return
+	end
+
+	table.sort(items, function(a, b)
+		return (a.pos - hrp.Position).Magnitude < (b.pos - hrp.Position).Magnitude
+	end)
+
+	local origin = hrp.CFrame
+	local count = if onlyNearest then 1 else #items
+	local collected = 0
+
+	for i = 1, count do
+		local entry = items[i]
+		if entry.prompt and entry.prompt.Parent and entry.prompt.Enabled then
+			hrp.CFrame = CFrame.new(entry.pos + Vector3.new(0, 3, 0))
+			task.wait(0.22)
+			if typeof(fireproximityprompt) == "function" then
+				pcall(fireproximityprompt, entry.prompt)
+				collected += 1
+			end
+			task.wait(0.18)
+		end
+	end
+
+	hrp.CFrame = origin
+	if Config.HighlightCollectibles then
+		refreshCollectibleHighlights()
+	end
+	sendMacNotification(
+		"Collectibles Triggered",
+		string.format("Triggered %d collectible(s) and returned you safely.", collected),
+		4,
+		"success"
+	)
+end
+
+local function openGameWindow(pageName: string)
+	if ReactBridge and type(ReactBridge.window) == "table" and type(ReactBridge.window.open) == "function" then
+		local ok = pcall(ReactBridge.window.open, pageName)
+		if ok then
+			sendMacNotification("Window Opened", "Opened " .. pageName .. " in Cabin Crew Simulator.", 3, "bell")
+			return
+		end
+	end
+	sendMacNotification("Unavailable", "Could not open " .. pageName .. " right now.", 3.5, "warning")
+end
+
+-- Build Tabs
+local overviewPage = createTab(1, "✦", "Overview")
+local cabinPage = createTab(2, "✈", "Cabin & Flight")
+local airportPage = createTab(3, "◈", "Airport & Farm")
+local notifyPage = createTab(4, "◉", "Notifications")
+local appearPage = createTab(5, "⚙", "Appearance")
+
+-- TAB 1: OVERVIEW
+local telemetryCard = createCard(overviewPage, 1, "Flight & Airline Telemetry", "Live stats synced directly from Cabin Crew Simulator.")
+local telemetryLabel = Instance.new("TextLabel")
+telemetryLabel.BackgroundTransparency = 1
+telemetryLabel.Size = UDim2.new(1, 0, 0, 0)
+telemetryLabel.AutomaticSize = Enum.AutomaticSize.Y
+telemetryLabel.Font = Enum.Font.GothamMedium
+telemetryLabel.TextSize = 13
+telemetryLabel.LineHeight = 1.28
+telemetryLabel.TextWrapped = true
+telemetryLabel.TextXAlignment = Enum.TextXAlignment.Left
+telemetryLabel.TextYAlignment = Enum.TextYAlignment.Top
+telemetryLabel.LayoutOrder = 3
+telemetryLabel.ZIndex = 5
+telemetryLabel.Parent = telemetryCard
+
+bindTheme(function()
+	telemetryLabel.TextColor3 = currentTheme().TextSecondary
+end)
+
+local checklistCard = createCard(overviewPage, 2, "Cabin Checklist Status", "Updates automatically when you start a flight.")
+local checklistLabel = Instance.new("TextLabel")
+checklistLabel.BackgroundTransparency = 1
+checklistLabel.Size = UDim2.new(1, 0, 0, 0)
+checklistLabel.AutomaticSize = Enum.AutomaticSize.Y
+checklistLabel.Font = Enum.Font.Gotham
+checklistLabel.TextSize = 12
+checklistLabel.LineHeight = 1.25
+checklistLabel.TextWrapped = true
+checklistLabel.TextXAlignment = Enum.TextXAlignment.Left
+checklistLabel.Text = "At Airport — open Flight Planner to start a flight and track live cabin tasks."
+checklistLabel.LayoutOrder = 3
+checklistLabel.ZIndex = 5
+checklistLabel.Parent = checklistCard
+
+bindTheme(function()
+	checklistLabel.TextColor3 = currentTheme().TextSecondary
+end)
+
+local menuCard = createCard(overviewPage, 3, "Quick Game Menus", "Launch any Cabin Crew Simulator window straight from macOS.")
+createButtonGrid(menuCard, 3, {
+	{ label = "Flight Planner", primary = true, onClick = function() openGameWindow("FlightPlanner") end },
+	{ label = "Live Flight Map", onClick = function() openGameWindow("LiveFlightMap") end },
+	{ label = "Missions", onClick = function() openGameWindow("Missions") end },
+	{ label = "Daily Rewards", onClick = function() openGameWindow("DailyRewards") end },
+	{ label = "Codes", onClick = function() openGameWindow("Codes") end },
+	{ label = "Store", onClick = function() openGameWindow("Store") end },
+	{ label = "Catalog", onClick = function() openGameWindow("Catalog") end },
+	{ label = "Settings", onClick = function() openGameWindow("Settings") end },
+})
+
+-- TAB 2: CABIN & FLIGHT
+local flightCtrlCard = createCard(cabinPage, 1, "Flight & Crew Controls", "Quick in-flight shortcuts wired to Cabin Crew Simulator's HUD.")
+createButtonGrid(flightCtrlCard, 3, {
+	{
+		label = "Teleport to Plane",
+		primary = true,
+		onClick = function()
+			if ReactBridge and type(ReactBridge.hud) == "table" and type(ReactBridge.hud.teleportToPlane) == "function" then
+				pcall(ReactBridge.hud.teleportToPlane)
+				sendMacNotification("Teleport to Plane", "Sent teleport request to your active aircraft.", 3.5, "bell")
+			else
+				sendMacNotification("No Active Flight", "Start or join a flight first.", 3.5, "warning")
+			end
+		end,
+	},
+	{
+		label = "Toggle Flight Tablet",
+		onClick = function()
+			if ReactBridge and type(ReactBridge.hud) == "table" and type(ReactBridge.hud.toggleTablet) == "function" then
+				pcall(ReactBridge.hud.toggleTablet)
+			end
+		end,
+	},
+	{
+		label = "Switch Camera View",
+		onClick = function()
+			if ReactBridge and type(ReactBridge.hud) == "table" and type(ReactBridge.hud.switchView) == "function" then
+				pcall(ReactBridge.hud.switchView)
+			end
+		end,
+	},
+	{
+		label = "Toggle Sprint",
+		onClick = function()
+			if ReactBridge and type(ReactBridge.hud) == "table" and type(ReactBridge.hud.toggleSprint) == "function" then
+				pcall(ReactBridge.hud.toggleSprint)
+			end
+		end,
+	},
+})
+
+local promptHelperCard = createCard(cabinPage, 2, "Cabin Prompt Helper", "Interact with enabled cabin prompts (overhead bins, doors, galley, etc.).")
+createButtonGrid(promptHelperCard, 3, {
+	{
+		label = "Trigger Nearest Prompt",
+		primary = true,
+		onClick = function()
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if not hrp or typeof(fireproximityprompt) ~= "function" then
+				sendMacNotification("Unavailable", "Character or prompt trigger unavailable.", 3.5, "warning")
+				return
+			end
+			local bestPrompt: ProximityPrompt? = nil
+			local bestDist = 25
+			for _, d in ipairs(workspace:GetDescendants()) do
+				if d:IsA("ProximityPrompt") and d.Enabled then
+					local p = d.Parent
+					local pos: Vector3? = if p and p:IsA("Attachment") then p.WorldPosition elseif p and p:IsA("BasePart") then p.Position else nil
+					if pos then
+						local dist = (pos - hrp.Position).Magnitude
+						if dist < bestDist then
+							bestDist = dist
+							bestPrompt = d
+						end
+					end
+				end
+			end
+			if bestPrompt then
+				pcall(fireproximityprompt, bestPrompt)
+				sendMacNotification("Prompt Triggered", (bestPrompt.ObjectText ~= "" and bestPrompt.ObjectText or bestPrompt.ActionText), 3, "success")
+			else
+				sendMacNotification("Nothing Nearby", "No enabled prompt within 25 studs.", 3, "warning")
+			end
+		end,
+	},
+	{
+		label = "Close/Open Flight Bins",
+		onClick = function()
+			if typeof(fireproximityprompt) ~= "function" then
+				return
+			end
+			local flights = workspace:FindFirstChild("flights")
+			local fired = 0
+			if flights then
+				for _, d in ipairs(flights:GetDescendants()) do
+					if d:IsA("ProximityPrompt") and d.Enabled and string.find(string.lower(d.ObjectText), "overhead bin", 1, true) then
+						pcall(fireproximityprompt, d)
+						fired += 1
+					end
+				end
+			end
+			sendMacNotification("Overhead Bins", string.format("Triggered %d enabled overhead bin prompt(s).", fired), 3.5, if fired > 0 then "success" else "warning")
+		end,
+	},
+})
+
+createToggle(promptHelperCard, 4, "Auto-Trigger Nearby Cabin Prompts (within 10 studs)", Config.AutoNearbyPrompts, function(on)
+	Config.AutoNearbyPrompts = on
+	sendMacNotification("Auto-Prompts", if on then "Enabled nearby prompt auto-trigger." else "Disabled nearby prompt auto-trigger.", 3, "bell")
+end)
+
+-- TAB 3: AIRPORT & FARM
+local rewardsCard = createCard(airportPage, 1, "Rewards & Paycheck", "Claim available Skybux rewards directly via game network.")
+createButtonGrid(rewardsCard, 3, {
+	{
+		label = "Claim Daily Reward",
+		primary = true,
+		onClick = function()
+			if Network and Network.Rewards and Network.Rewards.ClaimDailyReward then
+				pcall(function() Network.Rewards.ClaimDailyReward:Fire() end)
+				sendMacNotification("Daily Reward", "Sent Daily Reward claim request.", 3.5, "success")
+			end
+		end,
+	},
+	{
+		label = "Claim Paycheck",
+		onClick = function()
+			if Network and Network.Rewards and Network.Rewards.ClaimPaycheck then
+				pcall(function() Network.Rewards.ClaimPaycheck:Fire() end)
+				sendMacNotification("Paycheck", "Sent Paycheck claim request.", 3.5, "success")
+			end
+		end,
+	},
+	{
+		label = "Claim Group Reward",
+		onClick = function()
+			if Network and Network.Rewards and Network.Rewards.ClaimGroupReward then
+				pcall(function() Network.Rewards.ClaimGroupReward:Fire() end)
+				sendMacNotification("Group Reward", "Sent Group Reward claim request.", 3.5, "success")
+			end
+		end,
+	},
+})
+
+local collectiblesCard = createCard(airportPage, 2, "Airport Collectibles (Turkeys & Skybux)", "Locate or collect active Skybux markers around the airport.")
+local collectibleStatusLbl = Instance.new("TextLabel")
+collectibleStatusLbl.BackgroundTransparency = 1
+collectibleStatusLbl.Size = UDim2.new(1, 0, 0, 18)
+collectibleStatusLbl.Font = Enum.Font.GothamMedium
+collectibleStatusLbl.TextSize = 12
+collectibleStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+collectibleStatusLbl.Text = "Active airport collectibles: " .. tostring(#getCollectiblePrompts())
+collectibleStatusLbl.LayoutOrder = 3
+collectibleStatusLbl.ZIndex = 5
+collectibleStatusLbl.Parent = collectiblesCard
+
+bindTheme(function()
+	collectibleStatusLbl.TextColor3 = currentTheme().TextSecondary
+end)
+
+createToggle(collectiblesCard, 4, "Highlight Collectibles & Show Skybux Value", Config.HighlightCollectibles, function(on)
+	Config.HighlightCollectibles = on
+	refreshCollectibleHighlights()
+	sendMacNotification("Collectible ESP", if on then "Highlighting active airport collectibles." else "Cleared collectible highlights.", 3, "bell")
+end)
+
+createButtonGrid(collectiblesCard, 5, {
+	{ label = "Collect Nearest", primary = true, onClick = function() collectPrompts(true) end },
+	{ label = "Collect All Active", onClick = function() collectPrompts(false) end },
+})
+
+local movementCard = createCard(airportPage, 3, "Crew Movement", "Adjust character WalkSpeed in the airport or cabin.")
+createSlider(movementCard, 3, "WalkSpeed", 16, 65, Config.WalkSpeed, " ws", function(val)
+	Config.WalkSpeed = val
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = val
+	end
+end)
+createButton(movementCard, 4, "Reset WalkSpeed (16)", false, function()
+	Config.WalkSpeed = 16
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum.WalkSpeed = 16
+	end
+	sendMacNotification("Movement Reset", "WalkSpeed restored to 16.", 3, "bell")
+end)
+
+-- TAB 4: NOTIFICATIONS
+local notifyBuilderCard = createCard(notifyPage, 1, "macOS Notification Composer", "Send custom frosted-glass macOS banners anytime.")
+local customTitleBox = createTextBox(notifyBuilderCard, 3, "Notification Title...", "Cabin Crew Alert")
+local customMsgBox = createTextBox(notifyBuilderCard, 4, "Notification Message...", "Welcome aboard! Preparing cabin for departure.")
+local customLifetime = 5
+createSlider(notifyBuilderCard, 5, "Banner Lifetime", 2, 12, customLifetime, "s", function(v)
+	customLifetime = v
+end)
+createButton(notifyBuilderCard, 6, "◉  Send Notification", true, function()
+	local t = if customTitleBox.Text ~= "" then customTitleBox.Text else "Cabin Crew OS"
+	local d = if customMsgBox.Text ~= "" then customMsgBox.Text else "Notification triggered."
+	sendMacNotification(t, d, customLifetime, "bell")
+end)
+
+local presetsCard = createCard(notifyPage, 2, "Cabin Crew Preset Alerts", "One-click flight attendant notifications.")
+createButtonGrid(presetsCard, 3, {
+	{ label = "Boarding Complete", onClick = function() sendMacNotification("Boarding Complete", "All passengers are seated. Ready to close cabin doors.", 5, "success") end },
+	{ label = "Fasten Seatbelts", onClick = function() sendMacNotification("Seatbelt Sign On", "Please ensure seatbelts are fastened and tray tables stowed.", 5, "bell") end },
+	{ label = "Turbulence Ahead", onClick = function() sendMacNotification("Turbulence Advisory", "Cabin crew, please take your jumpseats immediately.", 5, "warning") end },
+	{ label = "Prepare for Landing", onClick = function() sendMacNotification("Cabin Arrival Check", "Cross-check doors and prepare cabin for landing.", 5, "bell") end },
+})
+
+local autoAlertCard = createCard(notifyPage, 3, "Automatic Game Notifications", "Get macOS glass banners automatically when events happen.")
+createToggle(autoAlertCard, 3, "Notify on Flight Phase Change", Config.NotifyOnPhaseChange, function(on)
+	Config.NotifyOnPhaseChange = on
+end)
+createToggle(autoAlertCard, 4, "Notify when Skybux Earned", Config.NotifyOnSkybux, function(on)
+	Config.NotifyOnSkybux = on
+end)
+createToggle(autoAlertCard, 5, "Notification Chime Sound", Config.NotifySound, function(on)
+	Config.NotifySound = on
+end)
+
+local historyCard = createCard(notifyPage, 4, "Recent Notification Log", "Last notifications triggered during this session.")
+local historyListLbl = Instance.new("TextLabel")
+historyListLbl.BackgroundTransparency = 1
+historyListLbl.Size = UDim2.new(1, 0, 0, 0)
+historyListLbl.AutomaticSize = Enum.AutomaticSize.Y
+historyListLbl.Font = Enum.Font.Gotham
+historyListLbl.TextSize = 12
+historyListLbl.TextWrapped = true
+historyListLbl.TextXAlignment = Enum.TextXAlignment.Left
+historyListLbl.Text = "No notifications sent yet."
+historyListLbl.LayoutOrder = 3
+historyListLbl.ZIndex = 5
+historyListLbl.Parent = historyCard
+
+bindTheme(function()
+	historyListLbl.TextColor3 = currentTheme().TextSecondary
+end)
+
+table.insert(historyListeners, function()
+	if #notificationHistory == 0 then
+		historyListLbl.Text = "No notifications sent yet."
+		return
+	end
+	local lines = {}
+	for i = 1, math.min(5, #notificationHistory) do
+		local entry = notificationHistory[i]
+		table.insert(lines, string.format("[%s] %s — %s", entry.time, entry.title, entry.desc))
+	end
+	historyListLbl.Text = table.concat(lines, "\n")
+end)
+
+-- TAB 5: APPEARANCE
+local themeCard = createCard(appearPage, 1, "macOS Glass Theme", "Switch between Dark Obsidian, Light Liquid Frost, and Midnight Sky.")
+createButtonGrid(themeCard, 3, {
+	{ label = "Obsidian Glass", primary = true, onClick = function() Config.ThemeName = "Obsidian Glass"; refreshTheme() end },
+	{ label = "Liquid Frost (Light)", onClick = function() Config.ThemeName = "Liquid Frost"; refreshTheme() end },
+	{ label = "Midnight Sky", onClick = function() Config.ThemeName = "Midnight Sky"; refreshTheme() end },
+})
+
+local glassTuneCard = createCard(appearPage, 2, "Frosted Glass & Blur", "Fine-tune background blur and window translucency.")
+createToggle(glassTuneCard, 3, "Background Acrylic Blur", Config.BlurEnabled, function(on)
+	Config.BlurEnabled = on
+	updateBlur()
+end)
+createSlider(glassTuneCard, 4, "Blur Intensity", 0, 24, Config.BlurSize, " px", function(val)
+	Config.BlurSize = val
+	updateBlur()
+end)
+createSlider(glassTuneCard, 5, "Glass Transparency", 10, 55, math.round(Config.GlassTransparency * 100), "%", function(val)
+	Config.GlassTransparency = val / 100
+	refreshTheme()
+end)
+
+local windowActionsCard = createCard(appearPage, 3, "Window Actions", "Minimize to the bottom Dock pill or unload completely.")
+createButtonGrid(windowActionsCard, 3, {
+	{ label = "Minimize to Dock", onClick = function() setMinimized(true) end },
+	{ label = "Unload Script", onClick = function() cleanup() end },
+})
+
+HeaderQuickNotify.MouseButton1Click:Connect(function()
+	local phase = getFlightPhase()
+	local sb = tonumber(getPlayerDataValue("skybux", 0)) or 0
+	sendMacNotification("Flight Status • " .. phase, string.format("%s  |  Skybux: $%s", getAirlineName(), formatNumber(sb)), 4.5, "bell")
+end)
+
+-- Keybind Toggle (RightControl)
+track(UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: boolean)
+	if gameProcessed then
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.RightControl then
+		setMinimized(not Config.Minimized)
+	end
+end))
+
+-- Live Telemetry & Auto-Notification Loop
+local lastPhase = getFlightPhase()
+local lastSkybux = tonumber(getPlayerDataValue("skybux", 0)) or 0
+
+local function updateLiveTelemetry()
+	local airline = getAirlineName()
+	local sb = tonumber(getPlayerDataValue("skybux", 0)) or 0
+	local flights = tonumber(getPlayerDataValue("flights", 0)) or 0
+	local sessionFlights = tonumber(getPlayerDataValue("sessionFlights", 0)) or 0
+	local missions = tonumber(getPlayerDataValue("missions", 0)) or 0
+	local turkeys = tonumber(getPlayerDataValue("thanksgivingTurkeys2026", 0)) or 0
+	local phase = getFlightPhase()
+
+	AirlineNameLbl.Text = airline
+	SkybuxLbl.Text = "Skybux: $" .. formatNumber(sb)
+	PhaseLbl.Text = "Phase: " .. phase
+	DockLabel.Text = string.format("✈  Cabin Crew OS  •  %s  •  $%s", phase, formatNumber(sb))
+
+	telemetryLabel.Text = string.format(
+		"Airline: %s\nSkybux: $%s   |   Phase: %s\nTotal Flights: %d (Session: %d)   |   Missions: %d   |   Turkeys: %d",
+		airline,
+		formatNumber(sb),
+		phase,
+		flights,
+		sessionFlights,
+		missions,
+		turkeys
+	)
+
+	-- Live Flight Checklist from Bridge.flightClient if active
+	local flightClient = Bridge and Bridge.flightClient
+	if flightClient and not flightClient.destroyed and flightClient.r_flight_folder then
+		local statusFolder = flightClient.r_flight_folder:FindFirstChild("status")
+		if statusFolder then
+			local lines = {}
+			for _, stageFolder in ipairs(statusFolder:GetChildren()) do
+				if stageFolder:IsA("Folder") then
+					for _, cardVal in ipairs(stageFolder:GetChildren()) do
+						if cardVal:IsA("BoolValue") then
+							local mark = if cardVal.Value then "[✓]" else "[ ]"
+							local cur = cardVal:GetAttribute("current")
+							local tot = cardVal:GetAttribute("total")
+							local progress = if cur ~= nil and tot ~= nil then string.format(" (%s/%s)", tostring(cur), tostring(tot)) else ""
+							table.insert(lines, string.format("%s %s%s", mark, cardVal.Name, progress))
+						end
+					end
+				end
+			end
+			checklistLabel.Text = if #lines > 0 then table.concat(lines, "\n") else "Flight active — awaiting cabin tasks."
+		end
+	else
+		checklistLabel.Text = "At Airport — open Flight Planner to start a flight and track live cabin tasks."
+	end
+
+	collectibleStatusLbl.Text = "Active airport collectibles: " .. tostring(#getCollectiblePrompts())
+
+	if Config.NotifyOnPhaseChange and phase ~= lastPhase then
+		sendMacNotification("Flight Phase Changed", string.format("Entered phase: %s", phase), 4.5, "bell")
+	end
+	lastPhase = phase
+
+	if Config.NotifyOnSkybux and sb > lastSkybux then
+		sendMacNotification("Skybux Earned!", string.format("+$%s Skybux  (Total: $%s)", formatNumber(sb - lastSkybux), formatNumber(sb)), 4.5, "success")
+	end
+	lastSkybux = sb
+end
+
+-- Auto-Prompt Loop & WalkSpeed enforcement
+local lastPromptAt = 0
+task.spawn(function()
+	while alive do
+		pcall(updateLiveTelemetry)
+
+		if Config.WalkSpeed ~= 16 then
+			local char = LocalPlayer.Character
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if hum and hum.WalkSpeed ~= Config.WalkSpeed then
+				hum.WalkSpeed = Config.WalkSpeed
+			end
+		end
+
+		if Config.AutoNearbyPrompts and os.clock() - lastPromptAt >= 0.45 and typeof(fireproximityprompt) == "function" then
+			local char = LocalPlayer.Character
+			local hrp = char and char:FindFirstChild("HumanoidRootPart") :: BasePart?
+			if hrp then
+				for _, d in ipairs(workspace:GetDescendants()) do
+					if d:IsA("ProximityPrompt") and d.Enabled then
+						local p = d.Parent
+						local pos: Vector3? = if p and p:IsA("Attachment") then p.WorldPosition elseif p and p:IsA("BasePart") then p.Position else nil
+						if pos and (pos - hrp.Position).Magnitude <= 10 then
+							lastPromptAt = os.clock()
+							pcall(fireproximityprompt, d)
+							break
+						end
+					end
+				end
+			end
+		end
+
+		task.wait(0.6)
+	end
+end)
+
+-- Initial Entrance Animation
+selectTab("Overview")
+refreshTheme()
+WindowAnchor.Position = UDim2.new(0.5, 0, 0.56, 0)
+tween(WindowAnchor, 0.36, { Position = UDim2.fromScale(0.5, 0.5) }, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+updateBlur()
+
+sendMacNotification("Cabin Crew OS Ready", "macOS Liquid Glass UI loaded. Press RightControl to toggle.", 5, "success")
